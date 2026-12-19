@@ -2,6 +2,7 @@
 
 import io
 import math
+from contextlib import contextmanager
 import struct
 from hashlib import md5
 from io import BytesIO
@@ -19,8 +20,18 @@ from .logger import LOGGER
 from .svg import SVG
 from .urls import URLFetchingError, fetch
 
-# Don’t crash when converting truncated images
-ImageFile.LOAD_TRUNCATED_IMAGES = True
+@contextmanager
+def _allow_truncated_images():
+    # Don't crash when converting truncated images. The Pillow flag is
+    # global, so only set it while WeasyPrint itself loads an image and
+    # restore the previous value afterwards, instead of changing how
+    # other code in the process loads images from import time on.
+    previous = ImageFile.LOAD_TRUNCATED_IMAGES
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    try:
+        yield
+    finally:
+        ImageFile.LOAD_TRUNCATED_IMAGES = previous
 
 # Don’t use Ghostscript to render possibly dangerous EPS files.
 EpsImagePlugin.gs_binary = False
@@ -118,6 +129,10 @@ class RasterImage:
             return LazyImage(self._cache, key, data)
 
     def get_x_object(self, interpolate, dpi_ratio):
+        with _allow_truncated_images():
+            return self._get_x_object(interpolate, dpi_ratio)
+
+    def _get_x_object(self, interpolate, dpi_ratio):
         if dpi_ratio == 1:
             width, height = self.width, self.height
         else:
@@ -309,28 +324,30 @@ def get_image_from_uri(cache, url_fetcher, options, url, forced_mime_type=None,
                 svg_exceptions.append(svg_exception)
         # Try pillow for raster images, or for failing SVG
         if image is None:
-            try:
-                pillow_image = Image.open(BytesIO(bytestring))
-            except Exception as raster_exception:
-                if mime_type == 'image/svg+xml':
-                    # Tried SVGImage then Pillow for a SVG, abort
-                    raise ImageLoadingError from svg_exceptions[0]
+            with _allow_truncated_images():
                 try:
-                    # Last chance, try SVG
-                    tree = ElementTree.fromstring(bytestring)
-                    image = SVGImage(tree, url, url_fetcher, context)
-                except Exception:
-                    # Tried Pillow then SVGImage for a raster, abort
-                    raise ImageLoadingError from raster_exception
-            else:
-                # Store image id to enable cache in Stream.add_image
-                image_id = md5(url.encode(), usedforsecurity=False).hexdigest()
-                try:
-                    image = RasterImage(
-                        pillow_image, image_id, bytestring, response.path, cache,
-                        orientation, options)
+                    pillow_image = Image.open(BytesIO(bytestring))
                 except Exception as raster_exception:
-                    raise ImageLoadingError from raster_exception
+                    if mime_type == 'image/svg+xml':
+                        # Tried SVGImage then Pillow for a SVG, abort
+                        raise ImageLoadingError from svg_exceptions[0]
+                    try:
+                        # Last chance, try SVG
+                        tree = ElementTree.fromstring(bytestring)
+                        image = SVGImage(tree, url, url_fetcher, context)
+                    except Exception:
+                        # Tried Pillow then SVGImage for a raster, abort
+                        raise ImageLoadingError from raster_exception
+                else:
+                    # Store image id to enable cache in Stream.add_image
+                    image_id = md5(
+                        url.encode(), usedforsecurity=False).hexdigest()
+                    try:
+                        image = RasterImage(
+                            pillow_image, image_id, bytestring, response.path,
+                            cache, orientation, options)
+                    except Exception as raster_exception:
+                        raise ImageLoadingError from raster_exception
 
     except (URLFetchingError, ImageLoadingError) as exception:
         LOGGER.error('Failed to load image at %r: %s', url, exception)

@@ -5,6 +5,7 @@ import gzip
 import io
 import os
 import re
+import subprocess
 import sys
 import threading
 import unicodedata
@@ -16,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urljoin, uses_relative
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFile
 
 from weasyprint import CSS, HTML, __main__
 from weasyprint.pdf.anchors import resolve_links
@@ -1594,3 +1595,28 @@ def test_unknown_document_write_pdf_option():
     assert len(logs) == 1
     assert logs[0].startswith('ERROR')
     assert 'bogus_option' in logs[0]
+
+
+def test_truncated_image_does_not_change_pillow_flag():
+    # Using WeasyPrint must not switch Pillow's global
+    # LOAD_TRUNCATED_IMAGES flag for the whole process, but truncated
+    # images embedded in a page should still be converted.
+    # Importing WeasyPrint in a fresh process must not flip the flag.
+    code = (
+        'from PIL import ImageFile; '
+        'assert ImageFile.LOAD_TRUNCATED_IMAGES is False; '
+        'import weasyprint; '
+        'assert ImageFile.LOAD_TRUNCATED_IMAGES is False')
+    subprocess.run([sys.executable, '-c', code], check=True)
+    image_file = io.BytesIO()
+    Image.new('RGB', (100, 100), (255, 0, 0)).save(image_file, format='JPEG')
+    truncated = image_file.getvalue()[:int(len(image_file.getvalue()) * 0.9)]
+    url = 'data:image/jpeg;base64,' + b64encode(truncated).decode()
+    for preset in (False, True):
+        ImageFile.LOAD_TRUNCATED_IMAGES = preset
+        try:
+            pdf = HTML(string=f'<img src="{url}">').write_pdf()
+            assert pdf.startswith(b'%PDF')
+            assert ImageFile.LOAD_TRUNCATED_IMAGES is preset
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = False
